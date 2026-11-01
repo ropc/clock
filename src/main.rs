@@ -329,10 +329,6 @@ async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static 
             },
             // dimming tick
             Either4::Third(_) => {
-                // TODO: create smooth transitions for this only incrementing/decrementing the brightness by one
-                // even better if there's a second or two delay so that a better target value is reached
-                // this way it can run at 30fps
-
                 let ambient_light_state = AMBIENT_LIGHT_STATE.try_get().unwrap_or_default();
                 // LED brightness is set by interpolating ambient light values
                 let lerp_t = (ambient_light_state.light_level as f32 / AMBIENT_LIGHT_EXPECTED_MAX).clamp(0.0, 1.0);
