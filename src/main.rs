@@ -37,8 +37,10 @@ const NTP_SERVER: &str = "pool.ntp.org";
 const NTP_SYNC_DELAY_SECONDS: u64 = 60 * 60 * 12;  // 12 hours in seconds
 const AMBIENT_LIGHT_DISPLAY_ON_THRESHOLD: u16 = 80;
 const AMBIENT_LIGHT_DISPLAY_OFF_THRESHOLD: u16 = 30;
-const AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD: f32 = 1_000.0;
+const AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD: u16 = 1_000;
 const PROXIMITY_THRESHOLD: u8 = 170;
+// gamma2.2 corrected values for better perceived brightness
+const GAMMA_22: [u8; 16] = [ 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 8, 9, 11, 13, 15,];
 
 bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => pio::InterruptHandler<PIO0>;
@@ -285,10 +287,6 @@ fn format_month(month: u32) -> &'static str {
     }
 }
 
-fn lerp(v0: f32, v1: f32, t: f32) -> f32 {
-    v0 + t * (v1 - v0)
-}
-
 #[embassy_executor::task]
 async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static mut I2c<'static, I2C0, i2c::Async>>>; 3]) {
     let mut set_decimal = true;
@@ -330,10 +328,9 @@ async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static 
             // dimming tick
             Either4::Third(_) => {
                 let ambient_light_state = AMBIENT_LIGHT_STATE.try_get().unwrap_or_default();
-                // LED brightness is set by interpolating ambient light values
-                let lerp_t = (ambient_light_state.light_level as f32 / AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD).clamp(0.0, 1.0);
-                let interpolated_level = lerp(0.0, Dimming::BRIGHTNESS_MAX.bits() as f32, lerp_t);
-                let ideal_brightness = Dimming::from_u8(interpolated_level as u8).unwrap_or_default();
+                // LED brightness is set according to gamma table
+                let normalized = ambient_light_state.light_level.min(AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD) as usize / AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD as usize;
+                let ideal_brightness = Dimming::from_u8(GAMMA_22[15 * normalized]).unwrap_or_default();
 
                 let next_offset = (ideal_brightness.bits() as i8 - current_brightness.bits() as i8).clamp(-1, 1);
                 let next_brightness = Dimming::from_u8((current_brightness.bits() as i8 + next_offset).clamp(0, 16) as u8).unwrap_or_default();
