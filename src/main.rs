@@ -40,7 +40,12 @@ const AMBIENT_LIGHT_DISPLAY_OFF_THRESHOLD: u16 = 30;
 const AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD: u16 = 1_000;
 const PROXIMITY_THRESHOLD: u8 = 170;
 // gamma2.2 corrected values for better perceived brightness
-const GAMMA_22: [u8; 16] = [ 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 8, 9, 11, 13, 15,];
+const GAMMA_22: [u8; 28] = [
+    0,  0,  0,  0,  0,  0,  1,
+    1,  1,  1,  2,  2,  3,  3,
+    4,  4,  5,  5,  6,  7,  8,
+    9,  10, 11, 12, 13, 14, 15,
+];
 
 bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => pio::InterruptHandler<PIO0>;
@@ -205,7 +210,7 @@ async fn time_sync_task(mut control: Control<'static>, stack: Stack<'static>) {
             let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buffer, &mut tx_meta, &mut tx_buffer);
             socket.bind(123).unwrap();
             let socket = UdpSocketWrapper::from(socket);
-            
+
             let ntp_context = NtpContext::new(EmbassyTimestampGenerator::default());
 
             let Ok(ntp_addrs) = stack
@@ -338,8 +343,8 @@ async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static 
             Either4::Third(_) => {
                 let ambient_light_state = AMBIENT_LIGHT_STATE.try_get().unwrap_or_default();
                 // LED brightness is set according to gamma table
-                let normalized = ambient_light_state.light_level.min(AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD) as usize / AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD as usize;
-                let ideal_brightness = Dimming::from_u8(GAMMA_22[15 * normalized]).unwrap_or_default();
+                let normalized = ambient_light_state.light_level.min(AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD) as f32 / AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD as f32;
+                let ideal_brightness = Dimming::from_u8(GAMMA_22[(27.0 * normalized) as usize]).unwrap_or_default();
 
                 let next_offset = (ideal_brightness.bits() as i8 - current_brightness.bits() as i8).clamp(-1, 1);
                 let next_brightness = Dimming::from_u8((current_brightness.bits() as i8 + next_offset).clamp(0, 16) as u8).unwrap_or_default();
