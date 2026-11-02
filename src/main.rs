@@ -35,10 +35,10 @@ const NETWORK_PASSWORD: &str = env!("NETWORK_PASSWORD");
 const TIMEZONE: &str = env!("TIMEZONE");
 const NTP_SERVER: &str = "pool.ntp.org";
 const NTP_SYNC_DELAY_SECONDS: u64 = 60 * 60 * 12;  // 12 hours in seconds
-const AMBIENT_LIGHT_BRIGHT_THRESHOLD: u16 = 500;
-const AMBIENT_LIGHT_DARK_THRESHOLD: u16 = 100;
-const AMBIENT_LIGHT_EXPECTED_MAX: f32 = 20_000.0;
-const PROXIMITY_THRESHOLD: u8 = 200;
+const AMBIENT_LIGHT_DISPLAY_ON_THRESHOLD: u16 = 80;
+const AMBIENT_LIGHT_DISPLAY_OFF_THRESHOLD: u16 = 30;
+const AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD: f32 = 1_000.0;
+const PROXIMITY_THRESHOLD: u8 = 170;
 
 bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => pio::InterruptHandler<PIO0>;
@@ -331,7 +331,7 @@ async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static 
             Either4::Third(_) => {
                 let ambient_light_state = AMBIENT_LIGHT_STATE.try_get().unwrap_or_default();
                 // LED brightness is set by interpolating ambient light values
-                let lerp_t = (ambient_light_state.light_level as f32 / AMBIENT_LIGHT_EXPECTED_MAX).clamp(0.0, 1.0);
+                let lerp_t = (ambient_light_state.light_level as f32 / AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD).clamp(0.0, 1.0);
                 let interpolated_level = lerp(0.0, Dimming::BRIGHTNESS_MAX.bits() as f32, lerp_t);
                 let ideal_brightness = Dimming::from_u8(interpolated_level as u8).unwrap_or_default();
 
@@ -340,6 +340,8 @@ async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static 
                 if current_brightness == next_brightness {
                     continue;  // no need to communicate with display
                 }
+
+                // info!("setting brightness to {}", &next_brightness.bits());
 
                 display0.set_dimming(next_brightness).unwrap();
                 display1.set_dimming(next_brightness).unwrap();
@@ -401,37 +403,40 @@ async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static 
 
 // #[embassy_executor::task]
 async fn human_interface_task(mut sensor: Apds9960Full<RefCellDevice<'_, &mut I2c<'_, I2C0, i2c::Async>>>) -> ! {
-    // TODO: implement time-sharing bc gesture engine and ambient light detection
-    // use the same hardware components
-
     // sensor.enable_gesture(true).unwrap();
     // sensor.enable_gesture_interrupt(true).unwrap();
-
     sensor.enable_proximity(true).unwrap();
-
+    
     // proximity config explanation:
-    //  ldrive: 0   == 100 mA (max)
+    //  ldrive: 0   == 100mA (max)
     //  pgain:  3   == 8x gain
     //  ppulse: 16  == 16 pulses
     //  pplen:  2   == 16us pulse length
     sensor.configure_proximity_led(0, 3, 16, 2).unwrap();
 
+    // gesture config explanation
+    //  ggain, gdrive, gpulse, gplen:   same as proximity
+    //  gwtime:         5                   == 22.4ms wait between gesture detection cycles
+    //  gpenth, gexth:  PROXIMITY_THRESHOLD == proximity threshold to enable/disable gesture detection
+    // sensor.configure_gesture(3, 0, 16, 2, 5, PROXIMITY_THRESHOLD, PROXIMITY_THRESHOLD).unwrap();
+
     // ALS config explanation:
-    //  atime:  0   == 712 ms integration time (max "exposure" time)
-    //  again:  3   == 64x gain
-    sensor.configure_als(0, 3).unwrap();
+    //  atime:  219 == 103ms    integration time ("exposure" time)
+    //      not using a longer time bc the sensor will run each proximity, gesture, and ALS engines in
+    //      sequence in a loop. to keep proximity values from getting too stale, limiting this to 103ms
+    //  again:  3   == 64x      gain
+    sensor.configure_als(219, 3).unwrap();
 
     let mut wakeup_signaled = false;
+    let mut ticker = Ticker::every(Duration::from_millis(50));
 
     loop {
-        // defmt::info!("Blink");
-        // Timer::after(Duration::from_millis(20)).await;
-        Timer::after_millis(20).await;
+        ticker.next().await;
 
         // let mut gesture_data_buf = [(0, 0, 0, 0); 1];
-        
-        // let gesture_data = sensor.read_gesture_fifo(&mut gesture_data_buf).ok();
+
         let proximity_data = sensor.proximity().ok();
+        // let gesture_data = sensor.read_gesture_fifo(&mut gesture_data_buf).ok();
         let light_data = sensor.color_clear().ok();
 
         // info!("proximity data: {}\tlight data: {}", proximity_data, light_data);
@@ -451,8 +456,8 @@ async fn human_interface_task(mut sensor: Apds9960Full<RefCellDevice<'_, &mut I2
 
             let new_state = AmbientLightState {
                 light_level: new_light_level,
-                is_dark_mode: (new_light_level < AMBIENT_LIGHT_DARK_THRESHOLD || current_state.is_dark_mode)
-                    && !(new_light_level > AMBIENT_LIGHT_BRIGHT_THRESHOLD),
+                is_dark_mode: (new_light_level < AMBIENT_LIGHT_DISPLAY_OFF_THRESHOLD || current_state.is_dark_mode)
+                    && !(new_light_level > AMBIENT_LIGHT_DISPLAY_ON_THRESHOLD),
             };
 
             if new_state != current_state {
