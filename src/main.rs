@@ -17,7 +17,7 @@ use embassy_rp::{
 };
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal, watch::Watch};
 use embassy_time::{Delay, Duration, Instant, Ticker, Timer };
-use chrono::{DateTime, Datelike, Timelike, Weekday};
+use chrono::{DateTime, Datelike, TimeDelta, Timelike, Weekday};
 use embedded_hal_bus::i2c::RefCellDevice;
 use periph::chips::light::Apds9960Full;
 use four_letter_phat_rs::{Dimming, FourLetterPhat};
@@ -287,9 +287,16 @@ fn format_month(month: u32) -> &'static str {
     }
 }
 
+/// get the instant the previous second started
+fn prev_second_start(offset_micros: u64) -> Instant {
+    let now = Instant::now();
+    let now_ntp = now.as_micros() + offset_micros;
+    let pico_ticks_offset = now_ntp - (now_ntp.div_euclid(1_000_000) * 1_000_000);
+    now - Duration::from_micros(pico_ticks_offset) - Duration::from_secs(1)
+}
+
 #[embassy_executor::task]
 async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static mut I2c<'static, I2C0, i2c::Async>>>; 3]) {
-    let mut set_decimal = true;
     let timezone = chrono_tz::Tz::from_str(TIMEZONE).expect("invalid timezone");
     let mut wakeup_timeout: Option<u64> = None;
     let mut clock_state_receiver = CLOCK_STATE.receiver().unwrap();
@@ -313,17 +320,19 @@ async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static 
                     display0.set_decimal(0).unwrap();
                     display0.set_decimal(1).unwrap();
                 },
-                ClockState::TimeSynced(_) => {
+                ClockState::TimeSynced(offset) => {
                     display0.clear_decimal(0).unwrap();
-                    seconds_ticker.reset_at(Instant::now() - Duration::from_secs(1));  // trigger display update
+                    seconds_ticker.reset_at(prev_second_start(offset));
                 },
             },
             // wakeup received
             Either4::Second(_) => {
-                info!("wakeup received");
+                let Some(ClockState::TimeSynced(offset)) = clock_state_receiver.try_get() else {
+                    continue;
+                };
                 // timeout 3 seconds from now
                 wakeup_timeout = Some(Instant::now().as_micros() + 3_000_000);
-                seconds_ticker.reset_at(Instant::now() - Duration::from_secs(1));  // trigger display update
+                seconds_ticker.reset_at(prev_second_start(offset));
             },
             // dimming tick
             Either4::Third(_) => {
@@ -373,7 +382,7 @@ async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static 
                 display0.set_digit(2, to_char(now.minute() / 10)).unwrap();
                 display0.set_digit(3, to_char(now.minute() % 10)).unwrap();
 
-                if set_decimal {
+                if now.second() % 2 == 0 {
                     display0.set_decimal(1).unwrap();
                 } else {
                     display0.clear_decimal(1).unwrap();
@@ -391,8 +400,6 @@ async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static 
                 display2.set_digit(2, to_char(now.day() / 10)).unwrap();
                 display2.set_digit(3, to_char(now.day() % 10)).unwrap();
 
-                // toggle decimal for next second
-                set_decimal = !set_decimal;
             },
         };
     }
