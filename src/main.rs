@@ -10,14 +10,11 @@ use embassy_executor::Spawner;
 use embassy_futures::select::{Either4, select4};
 use embassy_net::{Config, Stack, StackResources, dns::DnsQueryType, udp::PacketMetadata};
 use embassy_rp::{
-    bind_interrupts, clocks::RoscRng, dma,
-    gpio::{Level, Output}, i2c::{self, I2c},
-    peripherals::{DMA_CH0, I2C0, PIO0},
-    pio::{self, Pio},
+    bind_interrupts, clocks::RoscRng, dma, gpio::{Level, Output}, i2c::{self, I2c}, peripherals::{DMA_CH0, I2C0, PIO0}, pio::{self, Pio}, watchdog::Watchdog,
 };
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal, watch::Watch};
 use embassy_time::{Delay, Duration, Instant, Ticker, Timer };
-use chrono::{DateTime, Datelike, TimeDelta, Timelike, Weekday};
+use chrono::{DateTime, Datelike, Timelike, Weekday};
 use embedded_hal_bus::i2c::RefCellDevice;
 use periph::chips::light::Apds9960Full;
 use four_letter_phat_rs::{Dimming, FourLetterPhat};
@@ -90,7 +87,7 @@ enum AppError {
 }
 
 #[embassy_executor::main]
-async fn main(spawner: Spawner) -> ! {
+async fn main(spawner: Spawner) {
     let p = embassy_rp::init(Default::default());
 
     // To make flashing faster for development, you may want to flash the firmwares independently
@@ -162,8 +159,16 @@ async fn main(spawner: Spawner) -> ! {
     ];
 
     unwrap!(spawner.spawn(display_task(displays)));
+    unwrap!(spawner.spawn(human_interface_task(sensor)));
 
-    human_interface_task(sensor).await;
+    // reset after 5 if this crashes
+    let mut watchdog = Watchdog::new(p.WATCHDOG);
+    watchdog.start(Duration::from_secs(5));
+    loop {
+        // duration here resets the watchdog timeout to the given duration, not increment the counter
+        watchdog.feed(Duration::from_secs(5));
+        Timer::after_secs(1).await;
+    }
 }
 
 #[embassy_executor::task]
@@ -191,17 +196,17 @@ async fn time_sync_task(mut control: Control<'static>, stack: Stack<'static>) {
 
         info!("waiting for link...");
         stack.wait_link_up().await;
-        
+
         info!("waiting for DHCP...");
         stack.wait_config_up().await;
-        
+
         // And now we can use it!
         info!("Stack is up!");
         CLOCK_STATE.sender().send(ClockState::WifiConnected);
 
         loop {
             if !stack.is_link_up() || !stack.is_config_up() {
-                continue;  // trigger reconnect
+                break;  // trigger reconnect
             }
             let mut rx_meta = [PacketMetadata::EMPTY; 16];
             let mut rx_buffer = [0; 4096];
@@ -410,8 +415,8 @@ async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static 
     }
 }
 
-// #[embassy_executor::task]
-async fn human_interface_task(mut sensor: Apds9960Full<RefCellDevice<'_, &mut I2c<'_, I2C0, i2c::Async>>>) -> ! {
+#[embassy_executor::task]
+async fn human_interface_task(mut sensor: Apds9960Full<RefCellDevice<'static, &'static mut I2c<'static, I2C0, i2c::Async>>>) {
     // sensor.enable_gesture(true).unwrap();
     // sensor.enable_gesture_interrupt(true).unwrap();
     sensor.enable_proximity(true).unwrap();

@@ -1620,6 +1620,8 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97d4addcbed51e6aa5178ba85834d1748b70da0f3df4552382a10afbfe285ae3"
 dependencies = [
+ "cfg-if",
+ "defmt 1.1.1",
  "embassy-net",
  "sntpc",
 ]
