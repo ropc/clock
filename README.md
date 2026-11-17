@@ -13,7 +13,7 @@ code for a freeform circuit clock that lives on my nightstand
 - apds9960 gesture sensor
 - usb-c breakout
 
-## software
+## features
 - sync time with NTP, displays time as per `TIMEZONE` (chrono-tz's DST rules embedded at build time)
 - ambient light auto-brightness/sleep when dark
 - wake while sleeping on proximity detection
