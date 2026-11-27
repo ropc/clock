@@ -7,7 +7,7 @@ use cyw43::{Control, JoinOptions, aligned_bytes};
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use defmt::*;
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either4, select4};
+use embassy_futures::{join::{join, join3}, select::{Either4, select, select4}};
 use embassy_net::{Config, Stack, StackResources, dns::DnsQueryType, udp::PacketMetadata};
 use embassy_rp::{
     bind_interrupts, clocks::RoscRng, dma, gpio::{Level, Output}, i2c::{self, I2c}, peripherals::{DMA_CH0, I2C0, PIO0}, pio::{self, Pio}, watchdog::Watchdog,
@@ -31,7 +31,7 @@ const NETWORK_SSID: &str = env!("NETWORK_SSID");
 const NETWORK_PASSWORD: &str = env!("NETWORK_PASSWORD");
 const TIMEZONE: &str = env!("TIMEZONE");
 const NTP_SERVER: &str = "pool.ntp.org";
-const NTP_SYNC_DELAY_SECONDS: u64 = 60 * 60 * 12;  // 12 hours in seconds
+const NTP_SYNC_DELAY: Duration = Duration::from_secs(60 * 60 * 12);  // 12 hours in seconds
 const AMBIENT_LIGHT_DISPLAY_ON_THRESHOLD: u16 = 80;
 const AMBIENT_LIGHT_DISPLAY_OFF_THRESHOLD: u16 = 30;
 const AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD: u16 = 1_000;
@@ -78,12 +78,23 @@ enum ClockState {
     TimeSynced(u64),  // stores offset
 }
 
+impl ClockState {
+    fn is_synced(&self) -> bool {
+        match self {
+            ClockState::PoweredOn | ClockState::WifiConnected => false,
+            ClockState::TimeSynced(_) => true,
+        }
+    }
+}
+
 #[derive(Error, Debug, Format)]
 enum AppError {
     #[error("Empty DNS response")]
     EmptyDns,
     #[error("DNS error")]
     DnsError(embassy_net::dns::Error),
+    #[error("NTP sync error")]
+    NTP(&'static str),
 }
 
 #[embassy_executor::main]
@@ -142,7 +153,7 @@ async fn main(spawner: Spawner) {
     );
 
     unwrap!(spawner.spawn(net_task(runner)));
-    unwrap!(spawner.spawn(time_sync_task(control, stack)));
+    unwrap!(spawner.spawn(network_task(control, stack)));
 
     let scl = p.PIN_1;
     let sda = p.PIN_0;
@@ -184,70 +195,87 @@ async fn net_task(mut runner: embassy_net::Runner<'static, cyw43::NetDriver<'sta
 }
 
 #[embassy_executor::task]
-async fn time_sync_task(mut control: Control<'static>, stack: Stack<'static>) {
-    loop {
-        while let Err(err) = control
-            .join(NETWORK_SSID, JoinOptions::new(NETWORK_PASSWORD.as_bytes()))
-            .await
-        {
-            info!("join failed: {:?}", err);
-            Timer::after_secs(1).await;
+async fn network_task(mut control: Control<'static>, stack: Stack<'static>) {
+    let mut connection_fut = async || {
+        loop {
+            while let Err(err) = control
+                .join(NETWORK_SSID, JoinOptions::new(NETWORK_PASSWORD.as_bytes()))
+                .await
+            {
+                info!("join failed: {:?}", err);
+                Timer::after_secs(1).await;
+            }
+    
+            info!("waiting for link...");
+            stack.wait_link_up().await;
+    
+            info!("waiting for DHCP...");
+            stack.wait_config_up().await;
+    
+            // And now we can use it!
+            info!("Stack is up!");
+            CLOCK_STATE.sender().send(ClockState::WifiConnected);
+    
+            join(stack.wait_link_down(), stack.wait_config_down()).await;
         }
+    };
 
-        info!("waiting for link...");
-        stack.wait_link_up().await;
-
-        info!("waiting for DHCP...");
-        stack.wait_config_up().await;
-
-        // And now we can use it!
-        info!("Stack is up!");
-        CLOCK_STATE.sender().send(ClockState::WifiConnected);
+    let ntp_fut = async || {
+        let mut ticker = Ticker::every(NTP_SYNC_DELAY);
+        ticker.reset_at(Instant::now() - NTP_SYNC_DELAY);
 
         loop {
-            if !stack.is_link_up() || !stack.is_config_up() {
-                break;  // trigger reconnect
+            ticker.next().await;
+
+            let result = ntp_sync(&stack).await;
+            let is_clock_synced = CLOCK_STATE.try_get().is_some_and(|cs| cs.is_synced());
+
+            // retry in 1 second if time not synced
+            if result.is_err() && !is_clock_synced {
+                ticker.reset_at(Instant::now() - NTP_SYNC_DELAY + Duration::from_secs(1));
             }
-            let mut rx_meta = [PacketMetadata::EMPTY; 16];
-            let mut rx_buffer = [0; 4096];
-            let mut tx_meta = [PacketMetadata::EMPTY; 16];
-            let mut tx_buffer = [0; 4096];
-            let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buffer, &mut tx_meta, &mut tx_buffer);
-            socket.bind(123).unwrap();
-            let socket = UdpSocketWrapper::from(socket);
-
-            let ntp_context = NtpContext::new(EmbassyTimestampGenerator::default());
-
-            let Ok(ntp_addrs) = stack
-                .dns_query(NTP_SERVER, DnsQueryType::A)
-                .await
-                .map_err(|e: embassy_net::dns::Error| AppError::DnsError(e))
-                .and_then(|addr| if addr.is_empty() { Err(AppError::EmptyDns) } else { Ok(addr) })
-            else {
-                warn!("failed to resolve ntp server ip");
-                continue;
-            };
-            let addr: IpAddr = ntp_addrs[0].into();
-            let result = get_time(SocketAddr::from((addr, 123)), &socket, ntp_context).await;
-
-            match result {
-                Ok(time) => {
-                    info!("time is {}", time);
-                    CLOCK_STATE.sender().send(ClockState::TimeSynced(time.offset().try_into().expect("ntp offset should be positive")));
-                },
-                Err(e) => {
-                    error!("ntp error: {}", e);
-                    let is_synced = if let Some(ClockState::TimeSynced(_)) = CLOCK_STATE.try_get() { true } else { false };
-                    if !is_synced {
-                        Timer::after_secs(1).await;
-                        continue;
-                    }
-                },
-            };
-
-            Timer::after_secs(NTP_SYNC_DELAY_SECONDS).await;
-            info!("network still up: {}", stack.is_link_up());
         }
+    };
+
+    join(connection_fut(), ntp_fut()).await;
+}
+
+async fn ntp_sync(stack: &Stack<'_>) -> Result<(), AppError> {
+    let mut rx_meta = [PacketMetadata::EMPTY; 16];
+    let mut rx_buffer = [0; 4096];
+    let mut tx_meta = [PacketMetadata::EMPTY; 16];
+    let mut tx_buffer = [0; 4096];
+    let mut socket = UdpSocket::new(*stack, &mut rx_meta, &mut rx_buffer, &mut tx_meta, &mut tx_buffer);
+    socket.bind(123).unwrap();
+    let socket = UdpSocketWrapper::from(socket);
+
+    let ntp_context = NtpContext::new(EmbassyTimestampGenerator::default());
+
+    let Ok(ntp_addrs) = stack
+        .dns_query(NTP_SERVER, DnsQueryType::A)
+        .await
+        .map_err(|e: embassy_net::dns::Error| AppError::DnsError(e))
+        .and_then(|addr| if addr.is_empty() { Err(AppError::EmptyDns) } else { Ok(addr) })
+    else {
+        warn!("failed to resolve ntp server ip");
+        return Err(AppError::NTP("failed to resolve ntp server ip"));
+    };
+    let addr: IpAddr = ntp_addrs[0].into();
+    let result = get_time(SocketAddr::from((addr, 123)), &socket, ntp_context).await;
+
+    match result {
+        Ok(time) => {
+            info!("time is {}", time);
+            CLOCK_STATE.sender().send(ClockState::TimeSynced(time.offset().try_into().expect("ntp offset should be positive")));
+            Ok(())
+        },
+        Err(e) => {
+            error!("ntp error: {}", e);
+            match CLOCK_STATE.try_get() {
+                Some(ClockState::TimeSynced(_)) => Ok(()),
+                _ => Err(AppError::NTP("failed ntp sync")),
+            }
+        },
     }
 }
 
@@ -419,27 +447,28 @@ async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static 
 async fn human_interface_task(mut sensor: Apds9960Full<RefCellDevice<'static, &'static mut I2c<'static, I2C0, i2c::Async>>>) {
     // sensor.enable_gesture(true).unwrap();
     // sensor.enable_gesture_interrupt(true).unwrap();
-    sensor.enable_proximity(true).unwrap();
+    unwrap!(sensor.enable_proximity(true));
     
     // proximity config explanation:
     //  ldrive: 0   == 100mA (max)
     //  pgain:  3   == 8x gain
     //  ppulse: 16  == 16 pulses
     //  pplen:  2   == 16us pulse length
-    sensor.configure_proximity_led(0, 3, 16, 2).unwrap();
+    unwrap!(sensor.configure_proximity_led(0, 3, 16, 2));
 
     // gesture config explanation
     //  ggain, gdrive, gpulse, gplen:   same as proximity
     //  gwtime:         5                   == 22.4ms wait between gesture detection cycles
     //  gpenth, gexth:  PROXIMITY_THRESHOLD == proximity threshold to enable/disable gesture detection
-    // sensor.configure_gesture(3, 0, 16, 2, 5, PROXIMITY_THRESHOLD, PROXIMITY_THRESHOLD).unwrap();
+    unwrap!(sensor.enable_gesture(true));
+    unwrap!(sensor.configure_gesture(3, 0, 16, 2, 5, PROXIMITY_THRESHOLD, PROXIMITY_THRESHOLD));
 
     // ALS config explanation:
     //  atime:  219 == 103ms    integration time ("exposure" time)
     //      not using a longer time bc the sensor will run each proximity, gesture, and ALS engines in
     //      sequence in a loop. to keep proximity values from getting too stale, limiting this to 103ms
     //  again:  3   == 64x      gain
-    sensor.configure_als(219, 3).unwrap();
+    unwrap!(sensor.configure_als(219, 3));
 
     let mut wakeup_signaled = false;
     let mut ticker = Ticker::every(Duration::from_millis(50));
@@ -447,13 +476,14 @@ async fn human_interface_task(mut sensor: Apds9960Full<RefCellDevice<'static, &'
     loop {
         ticker.next().await;
 
-        // let mut gesture_data_buf = [(0, 0, 0, 0); 1];
+        let mut gesture_data_buf = [(0, 0, 0, 0); 32];
 
         let proximity_data = sensor.proximity().ok();
-        // let gesture_data = sensor.read_gesture_fifo(&mut gesture_data_buf).ok();
         let light_data = sensor.color_clear().ok();
+        let gesture_data = sensor.gesture_fifo_level()
+            .and_then(|level| sensor.read_gesture_fifo(if level >= 10 { &mut gesture_data_buf } else { &mut []}));
 
-        // info!("proximity data: {}\tlight data: {}", proximity_data, light_data);
+        info!("proximity data: {}\tlight data: {},\tgesture_data: {} count: {}", proximity_data, light_data, gesture_data, [gesture_data_buf[0], gesture_data_buf[9]]);
 
         if let Some(value) = proximity_data {
             if value > PROXIMITY_THRESHOLD && !wakeup_signaled {
