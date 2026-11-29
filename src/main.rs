@@ -1,14 +1,14 @@
 #![no_std]
 #![no_main]
 
-use core::{cell::RefCell, net::{IpAddr, Ipv4Addr, SocketAddr}, str::FromStr};
+use core::{cell::RefCell, net::{Ipv4Addr, SocketAddr}, str::FromStr};
 
 use cyw43::{Control, JoinOptions, aligned_bytes};
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use defmt::*;
 use embassy_executor::Spawner;
 use embassy_futures::{join::{join, join3}, select::{Either4, select, select4}};
-use embassy_net::{Config, IpAddress, IpEndpoint, Stack, StackResources, dns::DnsQueryType, tcp::TcpSocket, udp::PacketMetadata};
+use embassy_net::{Config, IpAddress, Stack, StackResources, dns::DnsQueryType, tcp::TcpSocket, udp::PacketMetadata};
 use embassy_rp::{
     bind_interrupts, clocks::RoscRng, dma, gpio::{Level, Output}, i2c::{self, I2c}, peripherals::{DMA_CH0, I2C0, PIO0}, pio::{self, Pio}, watchdog::Watchdog,
 };
@@ -61,6 +61,13 @@ static I2C_REF_CELL: StaticCell<RefCell<&mut I2c<'static, I2C0, i2c::Async>>> = 
 static CLOCK_STATE: Watch<CriticalSectionRawMutex, ClockState, 1> = Watch::new_with(ClockState::PoweredOn);
 static AMBIENT_LIGHT_STATE: Watch<CriticalSectionRawMutex, AmbientLightState, 2> = Watch::new();
 static WAKEUP_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static TEMPERATURE: Watch<CriticalSectionRawMutex, Temperature, 1> = Watch::new();
+
+#[derive(Debug, Format, Clone, Copy)]
+struct Temperature {
+    temp: i32,
+    last_updated: Instant,
+}
 
 #[derive(Debug, Format, Clone, Copy, PartialEq, Eq)]
 struct AmbientLightState {
@@ -109,6 +116,8 @@ enum AppError {
     // Tcp(#[from] embassy_net::tcp::Error),
     #[error(transparent)]
     Minimq(#[from] minimq::Error<embassy_net::tcp::Error>),
+    #[error("error parsing MQTT payload")]
+    TempParseError,
 }
 
 #[embassy_executor::main]
@@ -237,12 +246,11 @@ async fn network_task(mut control: Control<'static>, stack: Stack<'static>) {
     };
 
     let ntp_fut = async || {
+        // info!("ticker now: {}, sync_delay {}", Instant::now(), NTP_SYNC_DELAY);
         let mut ticker = Ticker::every(NTP_SYNC_DELAY);
-        ticker.reset_at(Instant::now() - NTP_SYNC_DELAY);
         
         loop {
             stack.wait_config_up().await;
-            ticker.next().await;
             info!("ntp sync");
 
             let result = ntp_sync(&stack).await;
@@ -250,8 +258,13 @@ async fn network_task(mut control: Control<'static>, stack: Stack<'static>) {
 
             // retry in 1 second if time not synced
             if result.is_err() && !is_clock_synced {
-                ticker.reset_at(Instant::now() - NTP_SYNC_DELAY + Duration::from_secs(1));
+                // ticker.reset_at(Instant::now() - NTP_SYNC_DELAY + Duration::from_secs(1));
+                Timer::after_secs(1).await;
+                continue;
             }
+
+            // wait until next sync tick
+            ticker.next().await;
         }
     };
 
@@ -302,7 +315,16 @@ async fn subscribe_mqtt(stack: &Stack<'_>) -> Result<(), AppError> {
         match mqtt_conn.recv().await {
             Ok(message) => match message.topic() {
                 MQTT_WEATHER_TOPIC => {
-                    info!("received weather: {}", &message.payload())
+                    let temp = str::from_utf8(message.payload())
+                        .map_err(|_| AppError::TempParseError)?
+                        .parse()
+                        .map_err(|_| AppError::TempParseError)?;
+                    info!("received /home/weather temp: {} C", temp);
+
+                    TEMPERATURE.sender().send(Temperature {
+                        temp: temp,
+                        last_updated: Instant::now(),
+                    });
                 },
                 _ => (),
             },
@@ -511,18 +533,33 @@ async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static 
                     display0.clear_decimal(1).unwrap();
                 }
 
-                // date displays
-                let weekday = format_weekday(now.weekday());
-                let month = format_month(now.month());
+                let temp = TEMPERATURE.try_get()
+                    .filter(|temp| Instant::now().duration_since(temp.last_updated) <= Duration::from_secs(60 * 15))
+                    .map(|t| t.temp);
 
-                for (pos, char) in weekday.chars().chain(month.chars()).enumerate() {
-                    let display = if pos < 4 { &mut display1 } else { &mut display2 };
-                    display.set_digit(pos as u8 % 4, char).unwrap();
+                if (8..10).contains(&(now.second() % 10)) && let Some(temp) = temp {
+                    // display temp
+                    display1.clear_digit(0).unwrap();
+                    display1.set_digit(1, if temp >= 0 { ' ' } else { '-' }).unwrap();
+                    display1.set_digit(2, to_char(temp.unsigned_abs() / 10)).unwrap();
+                    display1.set_digit(3, to_char(temp.unsigned_abs() % 10)).unwrap();
+                    display2.set_digit(0, '°').unwrap();
+                    display2.set_digit(1, 'C').unwrap();
+                    display2.clear_digit(2).unwrap();
+                    display2.clear_digit(3).unwrap();
+                } else {
+                    // display date
+                    let weekday = format_weekday(now.weekday());
+                    let month = format_month(now.month());
+    
+                    for (pos, char) in weekday.chars().chain(month.chars()).enumerate() {
+                        let display = if pos < 4 { &mut display1 } else { &mut display2 };
+                        display.set_digit(pos as u8 % 4, char).unwrap();
+                    }
+    
+                    display2.set_digit(2, to_char(now.day() / 10)).unwrap();
+                    display2.set_digit(3, to_char(now.day() % 10)).unwrap();
                 }
-
-                display2.set_digit(2, to_char(now.day() / 10)).unwrap();
-                display2.set_digit(3, to_char(now.day() % 10)).unwrap();
-
             },
         };
     }
