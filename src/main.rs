@@ -1,14 +1,14 @@
 #![no_std]
 #![no_main]
 
-use core::{cell::RefCell, net::{IpAddr, SocketAddr}, str::FromStr};
+use core::{cell::RefCell, net::{IpAddr, Ipv4Addr, SocketAddr}, str::FromStr};
 
 use cyw43::{Control, JoinOptions, aligned_bytes};
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use defmt::*;
 use embassy_executor::Spawner;
 use embassy_futures::{join::{join, join3}, select::{Either4, select, select4}};
-use embassy_net::{Config, Stack, StackResources, dns::DnsQueryType, udp::PacketMetadata};
+use embassy_net::{Config, IpAddress, IpEndpoint, Stack, StackResources, dns::DnsQueryType, tcp::TcpSocket, udp::PacketMetadata};
 use embassy_rp::{
     bind_interrupts, clocks::RoscRng, dma, gpio::{Level, Output}, i2c::{self, I2c}, peripherals::{DMA_CH0, I2C0, PIO0}, pio::{self, Pio}, watchdog::Watchdog,
 };
@@ -16,6 +16,7 @@ use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal,
 use embassy_time::{Delay, Duration, Instant, Ticker, Timer };
 use chrono::{DateTime, Datelike, Timelike, Weekday};
 use embedded_hal_bus::i2c::RefCellDevice;
+use minimq::{Buffers, ConfigBuilder, QoS, Session, SubscriptionOptions, TopicFilter};
 use periph::chips::light::Apds9960Full;
 use four_letter_phat_rs::{Dimming, FourLetterPhat};
 use sntpc::{NtpContext, get_time};
@@ -30,6 +31,11 @@ use {defmt_rtt as _, panic_probe as _};
 const NETWORK_SSID: &str = env!("NETWORK_SSID");
 const NETWORK_PASSWORD: &str = env!("NETWORK_PASSWORD");
 const TIMEZONE: &str = env!("TIMEZONE");
+const MQTT_USER: &str = env!("MQTT_USER");
+const MQTT_PASSWORD: &str = env!("MQTT_PASSWORD");
+const MQTT_SERVER: &str = env!("MQTT_SERVER");
+const MQTT_WEATHER_TOPIC: &str = "/home/weather";
+const MQTT_RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const NTP_SERVER: &str = "pool.ntp.org";
 const NTP_SYNC_DELAY: Duration = Duration::from_secs(60 * 60 * 12);  // 12 hours in seconds
 const AMBIENT_LIGHT_DISPLAY_ON_THRESHOLD: u16 = 80;
@@ -95,6 +101,14 @@ enum AppError {
     DnsError(embassy_net::dns::Error),
     #[error("NTP sync error")]
     NTP(&'static str),
+    #[error(transparent)]
+    MinimqConfig(#[from] minimq::ConfigError),
+    #[error(transparent)]
+    TcpConnect(#[from] embassy_net::tcp::ConnectError),
+    // #[error(transparent)]
+    // Tcp(#[from] embassy_net::tcp::Error),
+    #[error(transparent)]
+    Minimq(#[from] minimq::Error<embassy_net::tcp::Error>),
 }
 
 #[embassy_executor::main]
@@ -198,6 +212,7 @@ async fn net_task(mut runner: embassy_net::Runner<'static, cyw43::NetDriver<'sta
 async fn network_task(mut control: Control<'static>, stack: Stack<'static>) {
     let mut connection_fut = async || {
         loop {
+            info!("attempting to join network {}", NETWORK_SSID);
             while let Err(err) = control
                 .join(NETWORK_SSID, JoinOptions::new(NETWORK_PASSWORD.as_bytes()))
                 .await
@@ -217,15 +232,18 @@ async fn network_task(mut control: Control<'static>, stack: Stack<'static>) {
             CLOCK_STATE.sender().send(ClockState::WifiConnected);
     
             join(stack.wait_link_down(), stack.wait_config_down()).await;
+            info!("connection dropped");
         }
     };
 
     let ntp_fut = async || {
         let mut ticker = Ticker::every(NTP_SYNC_DELAY);
         ticker.reset_at(Instant::now() - NTP_SYNC_DELAY);
-
+        
         loop {
+            stack.wait_config_up().await;
             ticker.next().await;
+            info!("ntp sync");
 
             let result = ntp_sync(&stack).await;
             let is_clock_synced = CLOCK_STATE.try_get().is_some_and(|cs| cs.is_synced());
@@ -237,7 +255,82 @@ async fn network_task(mut control: Control<'static>, stack: Stack<'static>) {
         }
     };
 
-    join(connection_fut(), ntp_fut()).await;
+    let mqtt_fut = async || {
+        loop {
+            stack.wait_config_up().await;
+            info!("connecting to mqtt server");
+            match subscribe_mqtt(&stack).await {
+                Ok(_) => (),
+                Err(err) => {
+                    warn!("mqtt error: {}. retrying to subscribe in {}", err, MQTT_RECONNECT_DELAY);
+                    Timer::after(MQTT_RECONNECT_DELAY).await;
+                }
+            }
+        }
+    };
+
+    join3(connection_fut(), ntp_fut(), mqtt_fut()).await;
+}
+
+///
+/// will continue running until disconnect
+async fn subscribe_mqtt(stack: &Stack<'_>) -> Result<(), AppError> {
+    let mqtt_rx = &mut [0u8; 128];
+    let mqtt_tx = &mut [0u8; 256];
+    let tcp_rx = &mut [0u8; 256];
+    let tcp_tx = &mut [0u8; 256];
+
+    let ip = resolve_dns(MQTT_SERVER, &stack).await?;
+
+    let mut session = Session::new(
+        ConfigBuilder::new(Buffers::new(mqtt_rx, mqtt_tx))
+            .auth(MQTT_USER, MQTT_PASSWORD.as_bytes())?
+            .client_id("rust-clock")?,
+    );
+
+    let mut socket = TcpSocket::new(*stack, tcp_rx, tcp_tx);
+    socket.connect((ip, 1883)).await?;
+    let mut mqtt_conn = session.connect(socket).await?;
+
+    mqtt_conn.subscribe(&[
+        TopicFilter::new(MQTT_WEATHER_TOPIC)
+            .options(SubscriptionOptions::default().maximum_qos(QoS::AtLeastOnce))
+        ], &[])
+        .await?;
+
+    loop {
+        match mqtt_conn.recv().await {
+            Ok(message) => match message.topic() {
+                MQTT_WEATHER_TOPIC => {
+                    info!("received weather: {}", &message.payload())
+                },
+                _ => (),
+            },
+            Err(err) => {
+                return Err(err.into())
+            },
+        }
+    }
+}
+
+async fn resolve_dns(domain: &str, stack: &Stack<'_>) -> Result<Ipv4Addr, AppError> {
+    let result = stack
+        .dns_query(domain, DnsQueryType::A)
+        .await
+        .map_err(|e: embassy_net::dns::Error| AppError::DnsError(e))
+        .and_then(|resp| if resp.is_empty() {
+                Err(AppError::EmptyDns)
+            } else {
+                let IpAddress::Ipv4(addr) = resp[0];
+                Ok(addr)
+            });
+    match result {
+        Ok(addr) => Ok(addr),
+        Err(err) => {
+            warn!("failed to resolve ntp server ip: {}", err);
+            Err(AppError::NTP("failed to resolve ntp server ip"))
+        }
+    }
 }
 
 async fn ntp_sync(stack: &Stack<'_>) -> Result<(), AppError> {
@@ -245,22 +338,14 @@ async fn ntp_sync(stack: &Stack<'_>) -> Result<(), AppError> {
     let mut rx_buffer = [0; 4096];
     let mut tx_meta = [PacketMetadata::EMPTY; 16];
     let mut tx_buffer = [0; 4096];
+
     let mut socket = UdpSocket::new(*stack, &mut rx_meta, &mut rx_buffer, &mut tx_meta, &mut tx_buffer);
     socket.bind(123).unwrap();
     let socket = UdpSocketWrapper::from(socket);
 
     let ntp_context = NtpContext::new(EmbassyTimestampGenerator::default());
 
-    let Ok(ntp_addrs) = stack
-        .dns_query(NTP_SERVER, DnsQueryType::A)
-        .await
-        .map_err(|e: embassy_net::dns::Error| AppError::DnsError(e))
-        .and_then(|addr| if addr.is_empty() { Err(AppError::EmptyDns) } else { Ok(addr) })
-    else {
-        warn!("failed to resolve ntp server ip");
-        return Err(AppError::NTP("failed to resolve ntp server ip"));
-    };
-    let addr: IpAddr = ntp_addrs[0].into();
+    let addr = resolve_dns(NTP_SERVER, stack).await?;
     let result = get_time(SocketAddr::from((addr, 123)), &socket, ntp_context).await;
 
     match result {
