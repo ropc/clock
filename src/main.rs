@@ -225,17 +225,17 @@ async fn network_task(mut control: Control<'static>, stack: Stack<'static>) {
                 info!("join failed: {:?}", err);
                 Timer::after_secs(1).await;
             }
-    
+
             info!("waiting for link...");
             stack.wait_link_up().await;
-    
+
             info!("waiting for DHCP...");
             stack.wait_config_up().await;
-    
+
             // And now we can use it!
             info!("Stack is up!");
             CLOCK_STATE.sender().send(ClockState::WifiConnected);
-    
+
             join(stack.wait_link_down(), stack.wait_config_down()).await;
             info!("connection dropped");
         }

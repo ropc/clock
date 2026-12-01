@@ -32,14 +32,13 @@ enum DisplayMode {
 #[embassy_executor::task]
 pub async fn display_task(mut displays: [Display; 3]) -> ! {
     let timezone = Tz::from_str(TIMEZONE).expect("invalid timezone");
-    let mut current_brightness = Dimming::default();
     let mut ticker = Ticker::every(Duration::from_hz(30));  // 30 fps display
 
     loop {
         ticker.next().await;
 
         // set brightness
-        set_brightness(displays.each_mut(), &mut current_brightness);
+        set_brightness(displays.each_mut());
 
         // draw display
         let display_mode = derive_display_mode(&timezone);
@@ -88,7 +87,8 @@ fn derive_display_mode(timezone: &Tz) -> DisplayMode {
     }
 }
 
-fn set_brightness(displays: [&mut Display; 3], current_brightness: &mut Dimming) {
+fn set_brightness(displays: [&mut Display; 3]) {
+    let current_brightness = displays[0].get_dimming();
     let ambient_light_state = AMBIENT_LIGHT_STATE.try_get().unwrap_or_default();
     // LED brightness is set according to gamma table
     let normalized = ambient_light_state.light_level.min(AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD) as f32 / AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD as f32;
@@ -96,7 +96,7 @@ fn set_brightness(displays: [&mut Display; 3], current_brightness: &mut Dimming)
 
     let next_offset = (ideal_brightness.bits() as i8 - current_brightness.bits() as i8).clamp(-1, 1);
     let next_brightness = Dimming::from_u8((current_brightness.bits() as i8 + next_offset).clamp(0, 16) as u8).unwrap_or_default();
-    if *current_brightness == next_brightness {
+    if current_brightness == next_brightness {
         return;  // already correct brightness
     }
 
@@ -105,7 +105,6 @@ fn set_brightness(displays: [&mut Display; 3], current_brightness: &mut Dimming)
     displays[0].set_dimming(next_brightness).unwrap();
     displays[1].set_dimming(next_brightness).unwrap();
     displays[2].set_dimming(next_brightness).unwrap();
-    *current_brightness = next_brightness;
 }
 
 fn set_display_blank(displays: [&mut Display; 3]) {
