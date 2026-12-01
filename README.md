@@ -14,7 +14,7 @@ code for a freeform circuit clock that lives on my nightstand
 - usb-c breakout
 
 ## features
-- sync time with NTP, displays time as per `TIMEZONE` (chrono-tz's DST rules embedded at build time)
+- sync time with NTP, displays time in [US/Eastern](/src/main.rs#L60)
 - ambient light auto-brightness/sleep when dark
 - wake while sleeping on proximity detection
 
@@ -23,8 +23,6 @@ code for a freeform circuit clock that lives on my nightstand
 ```
 NETWORK_SSID="network"
 NETWORK_PASSWORD="password"
-TIMEZONE="US/Eastern"
-CHRONO_TZ_TIMEZONE_FILTER="${TIMEZONE}"
 ```
 
 build with `cargo run`, by default uses `probe-rs` but can also use `picotool` (see `/.cargo/config.toml`)

@@ -1,12 +1,9 @@
-use core::str::FromStr;
-
-use chrono_tz::Tz;
 use defmt::*;
 use embassy_rp::{i2c, peripherals::I2C0};
 use embassy_time::{Duration, Instant, Ticker};
 use embedded_hal_bus::i2c::RefCellDevice;
 use four_letter_phat_rs::{Dimming, FourLetterPhat};
-use chrono::{DateTime, Datelike, Timelike, Weekday};
+use jiff::{Timestamp, ZonedDateTime, civil::Weekday};
 
 use crate::{AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD, AMBIENT_LIGHT_STATE, CLOCK_STATE, ClockState, TEMPERATURE, TIMEZONE, WAKEUP_UNTIL};
 
@@ -24,14 +21,13 @@ const GAMMA_22: [u8; 28] = [
 enum DisplayMode {
     WifiConnecting,
     NTPSyncing,
-    TimeAndDate(#[defmt(Debug2Format)] DateTime<Tz>),
-    TimeAndWeather(#[defmt(Debug2Format)] DateTime<Tz>, i32),
+    TimeAndDate(ZonedDateTime),
+    TimeAndWeather(ZonedDateTime, i8),
     Blank,
 }
 
 #[embassy_executor::task]
 pub async fn display_task(mut displays: [Display; 3]) -> ! {
-    let timezone = Tz::from_str(TIMEZONE).expect("invalid timezone");
     let mut ticker = Ticker::every(Duration::from_hz(30));  // 30 fps display
 
     loop {
@@ -41,7 +37,7 @@ pub async fn display_task(mut displays: [Display; 3]) -> ! {
         set_brightness(displays.each_mut());
 
         // draw display
-        let display_mode = derive_display_mode(&timezone);
+        let display_mode = derive_display_mode();
         match display_mode {
             DisplayMode::Blank =>
                 set_display_blank(displays.each_mut()),
@@ -58,15 +54,15 @@ pub async fn display_task(mut displays: [Display; 3]) -> ! {
 }
 
 /// business logic to figure out display mode
-fn derive_display_mode(timezone: &Tz) -> DisplayMode {
+fn derive_display_mode() -> DisplayMode {
     match CLOCK_STATE.try_get().unwrap() {
         ClockState::PoweredOn => DisplayMode::WifiConnecting,
         ClockState::WifiConnected => DisplayMode::NTPSyncing,
         ClockState::TimeSynced(offset) => {
             let now = Instant::now().as_micros() + offset;
             let now: i64 = now.try_into().unwrap();
-            let now = DateTime::from_timestamp_micros(now).unwrap()
-                .with_timezone(timezone);
+            let now = Timestamp::from_microsecond(now).unwrap()
+                .to_zoned_datetime(TIMEZONE.clone());
 
             let ambient_light_state = AMBIENT_LIGHT_STATE.try_get().unwrap_or_default();
             let wakeup_none_or_expired = WAKEUP_UNTIL.try_get().map_or(true, |deadline| deadline <= Instant::now());
@@ -133,9 +129,9 @@ fn set_display_ntp_syncing(displays: [&mut Display; 3]) {
     displays[2].clear_display().unwrap();
 }
 
-fn set_display_time_date(displays: [&mut Display; 3], datetime: DateTime<Tz>) {
+fn set_display_time_date(displays: [&mut Display; 3], datetime: ZonedDateTime) {
     // display time
-    set_display_time(displays[0], datetime);
+    set_display_time(displays[0], &datetime);
 
     // display date
     let weekday = format_weekday(datetime.weekday());
@@ -150,22 +146,22 @@ fn set_display_time_date(displays: [&mut Display; 3], datetime: DateTime<Tz>) {
     displays[2].set_digit(3, to_char(datetime.day() % 10)).unwrap();
 }
 
-fn set_display_time_weather(displays: [&mut Display; 3], datetime: DateTime<Tz>, temperature: i32) {
+fn set_display_time_weather(displays: [&mut Display; 3], datetime: ZonedDateTime, temperature: i8) {
     // display time
-    set_display_time(displays[0], datetime);
+    set_display_time(displays[0], &datetime);
 
     // display temperature
     displays[1].clear_digit(0).unwrap();
     displays[1].set_digit(1, if temperature >= 0 { ' ' } else { '-' }).unwrap();
-    displays[1].set_digit(2, to_char(temperature.unsigned_abs() / 10)).unwrap();
-    displays[1].set_digit(3, to_char(temperature.unsigned_abs() % 10)).unwrap();
+    displays[1].set_digit(2, to_char(temperature.abs() / 10)).unwrap();
+    displays[1].set_digit(3, to_char(temperature.abs() % 10)).unwrap();
     displays[2].set_digit(0, ' ').unwrap();
     displays[2].set_digit(1, 'C').unwrap();
     displays[2].clear_digit(2).unwrap();
     displays[2].clear_digit(3).unwrap();
 }
 
-fn set_display_time(display: &mut Display, datetime: DateTime<Tz>) {
+fn set_display_time(display: &mut Display, datetime: &ZonedDateTime) {
     display.set_digit(0, to_char(datetime.hour() / 10)).unwrap();
     display.set_digit(1, to_char(datetime.hour() % 10)).unwrap();
 
@@ -183,7 +179,7 @@ fn set_display_time(display: &mut Display, datetime: DateTime<Tz>) {
     display.clear_decimal(3).unwrap();
 }
 
-fn to_char(num: u32) -> char {
+fn to_char(num: i8) -> char {
     // defmt::info!("converting {} to char", num);
     match num {
         1 => '1',
@@ -201,17 +197,17 @@ fn to_char(num: u32) -> char {
 
 fn format_weekday(weekday: Weekday) -> &'static str {
     match weekday {
-        Weekday::Sun => "Sun",
-        Weekday::Mon => "Mon",
-        Weekday::Tue => "Tue",
-        Weekday::Wed => "Wed",
-        Weekday::Thu => "Thu",
-        Weekday::Fri => "Fri",
-        Weekday::Sat => "Sat",
+        Weekday::Sunday => "Sun",
+        Weekday::Monday => "Mon",
+        Weekday::Tuesday => "Tue",
+        Weekday::Wednesday => "Wed",
+        Weekday::Thursday => "Thu",
+        Weekday::Friday => "Fri",
+        Weekday::Saturday => "Sat",
     }
 }
 
-fn format_month(month: u32) -> &'static str {
+fn format_month(month: i8) -> &'static str {
     match month {
         1 => "Jan",
         2 => "Feb",

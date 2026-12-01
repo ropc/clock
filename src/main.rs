@@ -33,7 +33,6 @@ mod display;
 
 const NETWORK_SSID: &str = env!("NETWORK_SSID");
 const NETWORK_PASSWORD: &str = env!("NETWORK_PASSWORD");
-const TIMEZONE: &str = env!("TIMEZONE");
 const MQTT_USER: &str = env!("MQTT_USER");
 const MQTT_PASSWORD: &str = env!("MQTT_PASSWORD");
 const MQTT_SERVER: &str = env!("MQTT_SERVER");
@@ -58,10 +57,11 @@ static CLOCK_STATE: Watch<CriticalSectionRawMutex, ClockState, 1> = Watch::new_w
 static AMBIENT_LIGHT_STATE: Watch<CriticalSectionRawMutex, AmbientLightState, 2> = Watch::new();
 static WAKEUP_UNTIL: Watch<CriticalSectionRawMutex, Instant, 1> = Watch::new();
 static TEMPERATURE: Watch<CriticalSectionRawMutex, Temperature, 1> = Watch::new();
+static TIMEZONE: jiff::tz::TimeZone = jiff::tz::include!("/usr/share/zoneinfo/US/Eastern");
 
 #[derive(Debug, Format, Clone, Copy)]
 struct Temperature {
-    temp: i32,
+    temp: i8,
     last_updated: Instant,
 }
 
