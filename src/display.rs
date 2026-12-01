@@ -40,7 +40,7 @@ pub async fn display_task(mut displays: [Display; 3]) -> ! {
 
         // set brightness
         set_brightness(displays.each_mut(), &mut current_brightness);
-        
+
         // draw display
         let display_mode = derive_display_mode(&timezone);
         match display_mode {
