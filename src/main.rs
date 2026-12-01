@@ -1,24 +1,23 @@
 #![no_std]
 #![no_main]
 
-use core::{cell::RefCell, net::{Ipv4Addr, SocketAddr}, str::FromStr};
+use core::{cell::RefCell, net::{Ipv4Addr, SocketAddr}};
 
 use cyw43::{Control, JoinOptions, aligned_bytes};
 use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use defmt::*;
 use embassy_executor::Spawner;
-use embassy_futures::{join::{join, join3}, select::{Either4, select, select4}};
+use embassy_futures::{join::{join, join3}};
 use embassy_net::{Config, IpAddress, Stack, StackResources, dns::DnsQueryType, tcp::TcpSocket, udp::PacketMetadata};
 use embassy_rp::{
     bind_interrupts, clocks::RoscRng, dma, gpio::{Level, Output}, i2c::{self, I2c}, peripherals::{DMA_CH0, I2C0, PIO0}, pio::{self, Pio}, watchdog::Watchdog,
 };
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal, watch::Watch};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, watch::Watch};
 use embassy_time::{Delay, Duration, Instant, Ticker, Timer };
-use chrono::{DateTime, Datelike, Timelike, Weekday};
 use embedded_hal_bus::i2c::RefCellDevice;
 use minimq::{Buffers, ConfigBuilder, QoS, Session, SubscriptionOptions, TopicFilter};
 use periph::chips::light::Apds9960Full;
-use four_letter_phat_rs::{Dimming, FourLetterPhat};
+use four_letter_phat_rs::FourLetterPhat;
 use sntpc::{NtpContext, get_time};
 use sntpc_net_embassy::UdpSocketWrapper;
 use sntpc_time_embassy::EmbassyTimestampGenerator;
@@ -26,7 +25,11 @@ use embassy_net::udp::UdpSocket;
 use thiserror::Error;
 use static_cell::StaticCell;
 
+use crate::display::display_task;
+
 use {defmt_rtt as _, panic_probe as _};
+
+mod display;
 
 const NETWORK_SSID: &str = env!("NETWORK_SSID");
 const NETWORK_PASSWORD: &str = env!("NETWORK_PASSWORD");
@@ -42,13 +45,6 @@ const AMBIENT_LIGHT_DISPLAY_ON_THRESHOLD: u16 = 80;
 const AMBIENT_LIGHT_DISPLAY_OFF_THRESHOLD: u16 = 30;
 const AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD: u16 = 1_000;
 const PROXIMITY_THRESHOLD: u8 = 170;
-// gamma2.2 corrected values for better perceived brightness
-const GAMMA_22: [u8; 28] = [
-    0,  0,  0,  0,  0,  0,  1,
-    1,  1,  1,  2,  2,  3,  3,
-    4,  4,  5,  5,  6,  7,  8,
-    9,  10, 11, 12, 13, 14, 15,
-];
 
 bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => pio::InterruptHandler<PIO0>;
@@ -60,7 +56,7 @@ static I2C_STATIC_CELL: StaticCell<I2c<'static, I2C0, i2c::Async>> = StaticCell:
 static I2C_REF_CELL: StaticCell<RefCell<&mut I2c<'static, I2C0, i2c::Async>>> = StaticCell::new();
 static CLOCK_STATE: Watch<CriticalSectionRawMutex, ClockState, 1> = Watch::new_with(ClockState::PoweredOn);
 static AMBIENT_LIGHT_STATE: Watch<CriticalSectionRawMutex, AmbientLightState, 2> = Watch::new();
-static WAKEUP_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static WAKEUP_UNTIL: Watch<CriticalSectionRawMutex, Instant, 1> = Watch::new();
 static TEMPERATURE: Watch<CriticalSectionRawMutex, Temperature, 1> = Watch::new();
 
 #[derive(Debug, Format, Clone, Copy)]
@@ -386,185 +382,6 @@ async fn ntp_sync(stack: &Stack<'_>) -> Result<(), AppError> {
     }
 }
 
-fn to_char(num: u32) -> char {
-    // defmt::info!("converting {} to char", num);
-    match num {
-        1 => '1',
-        2 => '2',
-        3 => '3',
-        4 => '4',
-        5 => '5',
-        6 => '6',
-        7 => '7',
-        8 => '8',
-        9 => '9',
-        _ => '0',
-    }
-}
-
-fn format_weekday(weekday: Weekday) -> &'static str {
-    match weekday {
-        Weekday::Sun => "Sun",
-        Weekday::Mon => "Mon",
-        Weekday::Tue => "Tue",
-        Weekday::Wed => "Wed",
-        Weekday::Thu => "Thu",
-        Weekday::Fri => "Fri",
-        Weekday::Sat => "Sat",
-    }
-}
-
-fn format_month(month: u32) -> &'static str {
-    match month {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => "  ",
-    }
-}
-
-/// get the instant the previous second started
-fn prev_second_start(offset_micros: u64) -> Instant {
-    let now = Instant::now();
-    let now_ntp = now.as_micros() + offset_micros;
-    let pico_ticks_offset = now_ntp - (now_ntp.div_euclid(1_000_000) * 1_000_000);
-    now - Duration::from_micros(pico_ticks_offset) - Duration::from_secs(1)
-}
-
-#[embassy_executor::task]
-async fn display_task(displays: [FourLetterPhat<RefCellDevice<'static, &'static mut I2c<'static, I2C0, i2c::Async>>>; 3]) {
-    let timezone = chrono_tz::Tz::from_str(TIMEZONE).expect("invalid timezone");
-    let mut wakeup_timeout: Option<u64> = None;
-    let mut clock_state_receiver = CLOCK_STATE.receiver().unwrap();
-    let mut seconds_ticker = Ticker::every(Duration::from_secs(1));
-    // smooth transition between brightness within one second: 1s / 16 (brightness steps) == 62ms
-    let mut dimming_ticker = Ticker::every(Duration::from_millis(62));
-    let mut current_brightness = Dimming::default();
-
-    let [mut display0, mut display1, mut display2] = displays;
-
-    // show that display is powered on
-    display0.set_decimal(0).unwrap();
-
-    loop {
-        match select4(clock_state_receiver.changed(), WAKEUP_SIGNAL.wait(), dimming_ticker.next(), seconds_ticker.next()).await {
-            // state change
-            Either4::First(new_state) => match new_state {
-                ClockState::PoweredOn => (),  // initial state; will not be changed to
-                ClockState::WifiConnected => {
-                    // nothing besides the first decimal will have been written to
-                    display0.set_decimal(0).unwrap();
-                    display0.set_decimal(1).unwrap();
-                },
-                ClockState::TimeSynced(offset) => {
-                    display0.clear_decimal(0).unwrap();
-                    seconds_ticker.reset_at(prev_second_start(offset));
-                },
-            },
-            // wakeup received
-            Either4::Second(_) => {
-                let Some(ClockState::TimeSynced(offset)) = clock_state_receiver.try_get() else {
-                    continue;
-                };
-                // timeout 3 seconds from now
-                wakeup_timeout = Some(Instant::now().as_micros() + 3_000_000);
-                seconds_ticker.reset_at(prev_second_start(offset));
-            },
-            // dimming tick
-            Either4::Third(_) => {
-                let ambient_light_state = AMBIENT_LIGHT_STATE.try_get().unwrap_or_default();
-                // LED brightness is set according to gamma table
-                let normalized = ambient_light_state.light_level.min(AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD) as f32 / AMBIENT_LIGHT_MAX_BRIGHTNESS_THRESHOLD as f32;
-                let ideal_brightness = Dimming::from_u8(GAMMA_22[(27.0 * normalized) as usize]).unwrap_or_default();
-
-                let next_offset = (ideal_brightness.bits() as i8 - current_brightness.bits() as i8).clamp(-1, 1);
-                let next_brightness = Dimming::from_u8((current_brightness.bits() as i8 + next_offset).clamp(0, 16) as u8).unwrap_or_default();
-                if current_brightness == next_brightness {
-                    continue;  // no need to communicate with display
-                }
-
-                // info!("setting brightness to {}", &next_brightness.bits());
-
-                display0.set_dimming(next_brightness).unwrap();
-                display1.set_dimming(next_brightness).unwrap();
-                display2.set_dimming(next_brightness).unwrap();
-                current_brightness = next_brightness;
-            },
-            // seconds tick
-            Either4::Fourth(_) => {
-                let Some(ClockState::TimeSynced(offset)) = clock_state_receiver.try_get() else {
-                    continue;
-                };
-
-                let now = Instant::now().as_micros();
-                let ambient_light_state = AMBIENT_LIGHT_STATE.try_get().unwrap_or_default();
-                let timeout_done = wakeup_timeout.map_or(true, |timeout| now > timeout);
-
-                if ambient_light_state.is_dark_mode && timeout_done {
-                    display0.clear_display().unwrap();
-                    display1.clear_display().unwrap();
-                    display2.clear_display().unwrap();
-                    wakeup_timeout = None;
-                    continue;
-                }
-
-                let now = DateTime::from_timestamp_micros((now + offset).try_into().unwrap()).unwrap();
-                let now = now.with_timezone(&timezone);
-
-                // time display
-                display0.set_digit(0, to_char(now.hour() / 10)).unwrap();
-                display0.set_digit(1, to_char(now.hour() % 10)).unwrap();
-
-                display0.set_digit(2, to_char(now.minute() / 10)).unwrap();
-                display0.set_digit(3, to_char(now.minute() % 10)).unwrap();
-
-                if now.second() % 2 == 0 {
-                    display0.set_decimal(1).unwrap();
-                } else {
-                    display0.clear_decimal(1).unwrap();
-                }
-
-                let temp = TEMPERATURE.try_get()
-                    .filter(|temp| Instant::now().duration_since(temp.last_updated) <= Duration::from_secs(60 * 15))
-                    .map(|t| t.temp);
-
-                if (8..10).contains(&(now.second() % 10)) && let Some(temp) = temp {
-                    // display temp
-                    display1.clear_digit(0).unwrap();
-                    display1.set_digit(1, if temp >= 0 { ' ' } else { '-' }).unwrap();
-                    display1.set_digit(2, to_char(temp.unsigned_abs() / 10)).unwrap();
-                    display1.set_digit(3, to_char(temp.unsigned_abs() % 10)).unwrap();
-                    display2.set_digit(0, '°').unwrap();
-                    display2.set_digit(1, 'C').unwrap();
-                    display2.clear_digit(2).unwrap();
-                    display2.clear_digit(3).unwrap();
-                } else {
-                    // display date
-                    let weekday = format_weekday(now.weekday());
-                    let month = format_month(now.month());
-    
-                    for (pos, char) in weekday.chars().chain(month.chars()).enumerate() {
-                        let display = if pos < 4 { &mut display1 } else { &mut display2 };
-                        display.set_digit(pos as u8 % 4, char).unwrap();
-                    }
-    
-                    display2.set_digit(2, to_char(now.day() / 10)).unwrap();
-                    display2.set_digit(3, to_char(now.day() % 10)).unwrap();
-                }
-            },
-        };
-    }
-}
-
 #[embassy_executor::task]
 async fn human_interface_task(mut sensor: Apds9960Full<RefCellDevice<'static, &'static mut I2c<'static, I2C0, i2c::Async>>>) {
     // sensor.enable_gesture(true).unwrap();
@@ -610,7 +427,7 @@ async fn human_interface_task(mut sensor: Apds9960Full<RefCellDevice<'static, &'
 
         if let Some(value) = proximity_data {
             if value > PROXIMITY_THRESHOLD && !wakeup_signaled {
-                WAKEUP_SIGNAL.signal(());
+                WAKEUP_UNTIL.sender().send(Instant::now() + Duration::from_secs(3));
                 wakeup_signaled = true;
             }
             if value < PROXIMITY_THRESHOLD && wakeup_signaled {
