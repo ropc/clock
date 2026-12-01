@@ -409,7 +409,6 @@ async fn human_interface_task(mut sensor: Apds9960Full<RefCellDevice<'static, &'
     //  again:  3   == 64x      gain
     unwrap!(sensor.configure_als(219, 3));
 
-    let mut wakeup_signaled = false;
     let mut ticker = Ticker::every(Duration::from_millis(50));
 
     loop {
@@ -425,14 +424,8 @@ async fn human_interface_task(mut sensor: Apds9960Full<RefCellDevice<'static, &'
         // info!("proximity data: {}\tlight data: {},\tgesture_data: {} count: {}", proximity_data, light_data, gesture_data, [gesture_data_buf[0], gesture_data_buf[9]]);
         info!("proximity data: {}\tlight data: {}", proximity_data, light_data);
 
-        if let Some(value) = proximity_data {
-            if value > PROXIMITY_THRESHOLD && !wakeup_signaled {
-                WAKEUP_UNTIL.sender().send(Instant::now() + Duration::from_secs(3));
-                wakeup_signaled = true;
-            }
-            if value < PROXIMITY_THRESHOLD && wakeup_signaled {
-                wakeup_signaled = false;
-            }
+        if let Some(value) = proximity_data && value > PROXIMITY_THRESHOLD {
+            WAKEUP_UNTIL.sender().send(Instant::now() + Duration::from_secs(3));
         }
 
         if let Some(new_light_level) = light_data {
