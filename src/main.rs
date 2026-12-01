@@ -582,8 +582,8 @@ async fn human_interface_task(mut sensor: Apds9960Full<RefCellDevice<'static, &'
     //  ggain, gdrive, gpulse, gplen:   same as proximity
     //  gwtime:         5                   == 22.4ms wait between gesture detection cycles
     //  gpenth, gexth:  PROXIMITY_THRESHOLD == proximity threshold to enable/disable gesture detection
-    unwrap!(sensor.enable_gesture(true));
-    unwrap!(sensor.configure_gesture(3, 0, 16, 2, 5, PROXIMITY_THRESHOLD, PROXIMITY_THRESHOLD));
+    // unwrap!(sensor.enable_gesture(true));
+    // unwrap!(sensor.configure_gesture(3, 0, 16, 2, 5, PROXIMITY_THRESHOLD, PROXIMITY_THRESHOLD));
 
     // ALS config explanation:
     //  atime:  219 == 103ms    integration time ("exposure" time)
@@ -598,14 +598,15 @@ async fn human_interface_task(mut sensor: Apds9960Full<RefCellDevice<'static, &'
     loop {
         ticker.next().await;
 
-        let mut gesture_data_buf = [(0, 0, 0, 0); 32];
+        // let mut gesture_data_buf = [(0, 0, 0, 0); 32];
 
         let proximity_data = sensor.proximity().ok();
         let light_data = sensor.color_clear().ok();
-        let gesture_data = sensor.gesture_fifo_level()
-            .and_then(|level| sensor.read_gesture_fifo(if level >= 10 { &mut gesture_data_buf } else { &mut []}));
+        // let gesture_data = sensor.gesture_fifo_level()
+        //     .and_then(|level| sensor.read_gesture_fifo(if level >= 10 { &mut gesture_data_buf } else { &mut []}));
 
-        info!("proximity data: {}\tlight data: {},\tgesture_data: {} count: {}", proximity_data, light_data, gesture_data, [gesture_data_buf[0], gesture_data_buf[9]]);
+        // info!("proximity data: {}\tlight data: {},\tgesture_data: {} count: {}", proximity_data, light_data, gesture_data, [gesture_data_buf[0], gesture_data_buf[9]]);
+        info!("proximity data: {}\tlight data: {}", proximity_data, light_data);
 
         if let Some(value) = proximity_data {
             if value > PROXIMITY_THRESHOLD && !wakeup_signaled {
